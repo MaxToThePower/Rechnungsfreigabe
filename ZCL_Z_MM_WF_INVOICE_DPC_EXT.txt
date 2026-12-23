@@ -1,0 +1,903 @@
+class ZCL_Z_MM_WF_INVOICE_DPC_EXT definition
+  public
+  inheriting from ZCL_Z_MM_WF_INVOICE_DPC
+  create public .
+
+public section.
+
+  methods /IWBEP/IF_MGW_APPL_SRV_RUNTIME~GET_STREAM
+    redefinition .
+protected section.
+
+  methods DOCATTACHMENTS_GET_ENTITY
+    redefinition .
+  methods INVOICEWORKITEMS_GET_ENTITYSET
+    redefinition .
+  methods CHECKWIS_GET_ENTITY
+    redefinition .
+private section.
+
+  methods READ_NOTE_CONTENT
+    importing
+      !IV_DOCID type SOFOLENTI1-DOC_ID
+    exporting
+      !EV_MIME_TYPE type STRING
+      !EV_VALUE type XSTRING
+      !EV_FILENAME type BITM_FILENAME
+      !EV_CREATEDON type CHAR60
+      !EV_DESCRIPTION type CHAR60
+      !EV_CREATEDBY type CHAR60 .
+  class-methods READ_PDF
+    importing
+      !IV_WORKITEMID type SWR_STRUCT-WORKITEMID
+      !IV_OBJECTID type TOAV0-OBJECT_ID
+    returning
+      value(RV_GEN_LINK) type STRING .
+  class-methods READ_PDF_CONTENT
+    importing
+      !IV_ARCHIVID type STRING
+      !IV_DOCID type STRING
+    exporting
+      !EV_MIME_TYPE type STRING
+      !EV_VALUE type XSTRING
+      !EV_FILENAME type BITM_FILENAME
+      !EV_CREATEDON type CHAR60
+      !EV_DESCRIPTION type CHAR60
+      !EV_CREATEDBY type CHAR60 .
+  methods CHECK_WI_RELEASED
+    importing
+      !IV_WI_ID type SWW_WIID
+    returning
+      value(RV_FLAG) type ABAP_BOOL .
+ENDCLASS.
+
+
+
+CLASS ZCL_Z_MM_WF_INVOICE_DPC_EXT IMPLEMENTATION.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Protected Method ZCL_Z_MM_WF_INVOICE_DPC_EXT->INVOICEWORKITEMS_GET_ENTITYSET
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_ENTITY_NAME                 TYPE        STRING
+* | [--->] IV_ENTITY_SET_NAME             TYPE        STRING
+* | [--->] IV_SOURCE_NAME                 TYPE        STRING
+* | [--->] IT_FILTER_SELECT_OPTIONS       TYPE        /IWBEP/T_MGW_SELECT_OPTION
+* | [--->] IS_PAGING                      TYPE        /IWBEP/S_MGW_PAGING
+* | [--->] IT_KEY_TAB                     TYPE        /IWBEP/T_MGW_NAME_VALUE_PAIR
+* | [--->] IT_NAVIGATION_PATH             TYPE        /IWBEP/T_MGW_NAVIGATION_PATH
+* | [--->] IT_ORDER                       TYPE        /IWBEP/T_MGW_SORTING_ORDER
+* | [--->] IV_FILTER_STRING               TYPE        STRING
+* | [--->] IV_SEARCH_STRING               TYPE        STRING
+* | [--->] IO_TECH_REQUEST_CONTEXT        TYPE REF TO /IWBEP/IF_MGW_REQ_ENTITYSET(optional)
+* | [<---] ET_ENTITYSET                   TYPE        ZCL_Z_MM_WF_INVOICE_MPC=>TT_INVOICEWORKITEM
+* | [<---] ES_RESPONSE_CONTEXT            TYPE        /IWBEP/IF_MGW_APPL_SRV_RUNTIME=>TY_S_MGW_RESPONSE_CONTEXT
+* | [!CX!] /IWBEP/CX_MGW_BUSI_EXCEPTION
+* | [!CX!] /IWBEP/CX_MGW_TECH_EXCEPTION
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD invoiceworkitems_get_entityset.
+
+    TYPES: BEGIN OF s_rechnung,
+             belnr TYPE re_belnr,
+             gjahr TYPE gjahr,
+           END OF s_rechnung.
+
+    DATA: lt_hrus_d2          TYPE TABLE OF hrus_d2,
+          lr_uname            TYPE RANGE OF swwuserwi-user_id,
+          lr_invoice_numbers  TYPE RANGE OF mmiv_belnr_gjahr,
+          lr_purchase_orders  TYPE RANGE OF ebeln,
+          ls_uname            LIKE LINE OF lr_uname,
+          ls_invoice_number   LIKE LINE OF lr_invoice_numbers,
+          ls_purchase_order   LIKE LINE OF lr_purchase_orders,
+          lr_rechnungsnummer  TYPE RANGE OF sww_wi2obj-sont_key_part_1,
+          lr_gjahr            TYPE RANGE OF sww_wi2obj-sont_key_part_2,
+          lr_bearbeitertext   TYPE RANGE OF user_addr-name_textc,
+          lr_bearbeiternummer TYPE RANGE OF user_addr-bname,
+          lr_betrag           TYPE RANGE OF c_supplierinvoicelist-invoicegrossamount,
+          lr_lieferantnummer  TYPE RANGE OF c_supplierinvoicelist-invoicingparty,
+          lr_lieferanttext    TYPE RANGE OF c_supplierinvoicelist-invoicingpartyname,
+          lr_bukrs            TYPE RANGE OF c_supplierinvoicelist-companycode,
+          lr_workitemnummer   TYPE RANGE OF swwwihead-wi_id,
+          lr_signdocnummer    TYPE RANGE OF zmm_signature-sign_document_id,
+          lv_pdf_identifier   TYPE toav0-object_id,
+          lt_rechnung_id      TYPE TABLE OF s_rechnung.
+
+    DATA(lt_filter_so) = io_tech_request_context->get_filter( )->get_filter_select_options( ).
+
+    DATA(lv_filter_schritt) = VALUE #( lt_filter_so[ property = 'WORKFLOWSCHRITT' ]-select_options[ 1 ]-low OPTIONAL ).
+    DATA(ls_user_filer) = VALUE #( lt_filter_so[ property = 'BENUTZER' ]-select_options[ 1 ]-low OPTIONAL ).
+    IF ls_user_filer IS NOT INITIAL.
+      IF ls_user_filer CA ','.
+        SPLIT ls_user_filer AT ',' INTO TABLE DATA(lt_user_filter).
+      ELSE.
+        APPEND ls_user_filer TO lt_user_filter.
+      ENDIF.
+      LOOP AT lt_user_filter ASSIGNING FIELD-SYMBOL(<fs_user_filter>).
+        DATA(lv_filter_beutzer) = CONV swwuserwi-user_id( <fs_user_filter> ).
+        APPEND VALUE #( sign = 'I' option = 'EQ' low = lv_filter_beutzer ) TO lr_uname.
+      ENDLOOP.
+    ENDIF.
+
+    "Die Vertreterregel wird fürs erste rausgenommen, da potentielle Vertreter über den WF ermittelt werden!
+    SELECT * FROM hrus_d2 INTO CORRESPONDING FIELDS OF TABLE @lt_hrus_d2
+         WHERE rep_name = @sy-uname.
+
+    "Prüfund auf passive Vertreter
+    IF line_exists( lt_hrus_d2[ active = abap_false ] ).
+      SELECT objid FROM twfs INTO TABLE @DATA(lt_sub_passive)
+        WHERE uname    = @sy-uname
+        AND   active   = @abap_false
+        AND   rep_flag = @abap_true.
+      IF sy-subrc = 0.
+        LOOP AT lt_sub_passive ASSIGNING FIELD-SYMBOL(<fs_sub_passive>).
+          ls_uname-low = <fs_sub_passive>-objid.
+          ls_uname-sign = 'I'.
+          ls_uname-option = 'EQ'.
+          APPEND ls_uname TO lr_uname.
+          CLEAR ls_uname.
+        ENDLOOP.
+      ENDIF.
+    ENDIF.
+
+    LOOP AT lt_hrus_d2 INTO DATA(ls_hrus_d2) WHERE begda <= sy-datum AND endda >= sy-datum AND active = abap_true.
+      ls_uname-low = ls_hrus_d2-us_name.
+      ls_uname-sign = 'I'.
+      ls_uname-option = 'EQ'.
+      APPEND ls_uname TO lr_uname.
+      CLEAR ls_uname.
+    ENDLOOP.
+
+    ls_uname-low = sy-uname.
+    ls_uname-sign = 'I'.
+    ls_uname-option = 'EQ'.
+
+    APPEND ls_uname TO lr_uname.
+
+    SORT lr_uname BY low.
+    DELETE ADJACENT DUPLICATES FROM lr_uname.
+
+    SELECT  swwuserwi~wi_id, swwuserwi~user_id, user_addrp~bname, user_addrp~name_first, user_addrp~name_last, user_addrp~name_text, swwwihead~wi_text, swwwihead~step_id,
+            sww_wi2obj~sont_key_part_1, sww_wi2obj~sont_key_part_2
+      FROM swwuserwi JOIN user_addrp ON swwuserwi~user_id = user_addrp~bname JOIN swwwihead ON swwuserwi~wi_id = swwwihead~wi_id LEFT JOIN swwwideadl ON swwuserwi~wi_id = swwwideadl~wi_id
+      JOIN sww_wi2obj ON swwuserwi~wi_id = sww_wi2obj~wi_id
+      WHERE swwuserwi~user_id IN @lr_uname
+      AND swwuserwi~user_id IN @lr_bearbeiternummer
+      AND swwuserwi~wi_id IN @lr_workitemnummer
+      AND swwuserwi~no_sel = @abap_false
+      AND user_addrp~name_text IN @lr_bearbeitertext
+      AND ( swwwihead~wfd_id = 'WS00800303' OR swwwihead~wfd_id = 'WS00800238' )
+      AND swwwihead~wi_type = 'W'
+      AND ( ( swwwihead~wi_stat = 'READY' OR swwwihead~wi_stat = 'SELECTED' ) OR ( swwwihead~wi_stat = 'WAITING' AND swwwideadl~wi_dsd LE @sy-datum ) )
+      AND sww_wi2obj~sont_key_part_1 IN @lr_rechnungsnummer
+      AND sww_wi2obj~sont_key_part_2 IN @lr_gjahr
+      INTO TABLE @DATA(lt_wrkflw_user).
+
+    IF lt_wrkflw_user IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    lt_rechnung_id = VALUE #(
+      FOR ls_wi2obj_temp IN lt_wrkflw_user
+        ( belnr = ls_wi2obj_temp-sont_key_part_1 gjahr = ls_wi2obj_temp-sont_key_part_2 )
+    ).
+
+    SELECT belnr, gjahr, process_step, sign_document_id FROM zmm_signature
+      FOR ALL ENTRIES IN  @lt_rechnung_id
+      WHERE belnr = @lt_rechnung_id-belnr
+      AND gjahr = @lt_rechnung_id-gjahr
+      AND process_step = @lv_filter_schritt
+      AND rejected = @abap_false
+      AND signed = @abap_false
+      AND sign_document_id IN @lr_signdocnummer
+      AND sign_document_id IS NOT INITIAL
+      INTO TABLE @DATA(lt_mm_signature).
+
+    LOOP AT lt_wrkflw_user INTO DATA(ls_parts).
+      CLEAR: ls_invoice_number, ls_purchase_order.
+      IF ls_parts-sont_key_part_2 IS NOT INITIAL.
+        CONCATENATE ls_parts-sont_key_part_1 ls_parts-sont_key_part_2 INTO ls_invoice_number-low SEPARATED BY '/'.
+        ls_invoice_number-sign = 'I'.
+        ls_invoice_number-option = 'EQ'.
+        APPEND ls_invoice_number TO lr_invoice_numbers.
+      ELSE.
+        ls_purchase_order-sign = 'I'.
+        ls_purchase_order-option = 'EQ'.
+        ls_purchase_order-low = ls_parts-sont_key_part_1.
+        APPEND ls_purchase_order TO lr_purchase_orders.
+      ENDIF.
+    ENDLOOP.
+
+    "1 : Supplier Invoice
+    IF lr_invoice_numbers IS NOT INITIAL.
+      SELECT supplierinvoice, fiscalyear, invoicingparty, invoicingpartyname, companycode, documentcurrency, invoicegrossamount
+        FROM c_supplierinvoicelist
+        WHERE supplierinvoicewthnfiscalyear IN @lr_invoice_numbers
+        AND invoicegrossamount IN @lr_betrag
+        AND invoicingparty IN @lr_lieferantnummer
+        AND invoicingpartyname IN @lr_lieferanttext
+        AND companycode IN @lr_bukrs
+        INTO TABLE @DATA(lt_supplierinvoicelist).
+    ENDIF.
+
+    "2: Purchase Orders//Billing plan
+    IF lr_purchase_orders IS NOT INITIAL.
+      SELECT purchaseorder, supplier, suppliername, companycode, documentcurrency, purchaseordernetamount
+        FROM c_purchaseorderfs
+        WHERE purchaseorder IN @lr_purchase_orders
+        INTO TABLE @DATA(lt_purchase).
+    ENDIF.
+
+    LOOP AT lt_purchase INTO DATA(purchase).
+      APPEND INITIAL LINE TO lt_supplierinvoicelist ASSIGNING FIELD-SYMBOL(<fs_inv>).
+      <fs_inv>-supplierinvoice = purchase-purchaseorder.
+      <fs_inv>-invoicingparty = purchase-supplier.
+      <fs_inv>-invoicingpartyname = purchase-suppliername.
+      <fs_inv>-documentcurrency = purchase-documentcurrency.
+      <fs_inv>-invoicegrossamount = purchase-purchaseordernetamount.
+      <fs_inv>-companycode = purchase-companycode.
+    ENDLOOP.
+
+    LOOP AT lt_supplierinvoicelist INTO DATA(ls_inv).
+      READ TABLE lt_mm_signature INTO DATA(ls_mm_signature)
+       WITH KEY
+       belnr = ls_inv-supplierinvoice
+       process_step = lv_filter_schritt.
+      IF sy-subrc <> 0 OR ls_mm_signature-sign_document_id IS INITIAL.
+        CONTINUE.
+      ENDIF.
+
+      APPEND INITIAL LINE TO et_entityset ASSIGNING FIELD-SYMBOL(<fs_out>).
+
+      <fs_out>-workflowschritt = ls_mm_signature-process_step.
+      <fs_out>-signdocumentnummer = ls_mm_signature-sign_document_id.
+
+      <fs_out>-rechnungsnummer = ls_inv-supplierinvoice.
+      <fs_out>-gjahr = ls_inv-fiscalyear.
+      <fs_out>-lieferantnummer = ls_inv-invoicingparty.
+      <fs_out>-lieferanttext = ls_inv-invoicingpartyname.
+      <fs_out>-buchungskreis = ls_inv-companycode.
+      <fs_out>-waehrung = ls_inv-documentcurrency.
+      <fs_out>-betrag = ls_inv-invoicegrossamount.
+
+      IF ls_inv-fiscalyear IS NOT INITIAL.
+        CONCATENATE ls_inv-supplierinvoice ls_inv-fiscalyear INTO lv_pdf_identifier.
+      ELSE.
+        lv_pdf_identifier =  ls_inv-supplierinvoice.
+        <fs_out>-istrechnungsplan = abap_true.
+      ENDIF.
+
+      READ TABLE lt_wrkflw_user INTO DATA(ls_wi2obj)
+      WITH KEY
+      sont_key_part_1 = ls_inv-supplierinvoice.
+
+      IF sy-subrc = 0.
+        IF ls_wi2obj-wi_id IS NOT INITIAL.
+          <fs_out>-workitemnummer = ls_wi2obj-wi_id.
+        ENDIF.
+
+        <fs_out>-pdf = read_pdf(
+          EXPORTING
+            iv_objectid   = lv_pdf_identifier
+            iv_workitemid = CONV #( <fs_out>-workitemnummer )
+        ).
+        <fs_out>-bearbeiternummer = ls_wi2obj-user_id.
+        <fs_out>-bearbeitertext = ls_wi2obj-name_text.
+      ENDIF.
+      CLEAR: ls_wi2obj, ls_inv, "ls_wihead, lv_pdf_identifier.
+             lv_pdf_identifier.
+    ENDLOOP.
+
+    DATA(lr_lock_helper) = NEW zmm_lock_helper( ).
+    lr_lock_helper->delete_by_user( sy-uname ).
+    lr_lock_helper->delete_old_entries( ).
+    COMMIT WORK AND WAIT.
+    DATA(lt_lock_sig) = lr_lock_helper->read_all( ).
+
+    LOOP AT lt_lock_sig ASSIGNING FIELD-SYMBOL(<fs_lock_sig>).
+      DATA(lv_gjahr) = COND sww_sont_part_key_2( WHEN <fs_lock_sig>-gjahr IS INITIAL THEN space ELSE <fs_lock_sig>-gjahr ).
+      SELECT DISTINCT h~top_wi_id, h~wi_stat, h~wi_type, h~wi_aagent FROM swwwihead AS h JOIN sww_wi2obj AS o
+        ON  h~wi_id = o~wi_id
+        INTO TABLE @DATA(lt_sww_head_obj)
+        WHERE o~sont_key_part_1 = @<fs_lock_sig>-belnr
+        AND   o~sont_key_part_2 = @lv_gjahr.
+
+      DATA(lv_top_wi_id) = VALUE #( lt_sww_head_obj[ wi_stat = 'STARTED' wi_type = 'F' ]-top_wi_id OPTIONAL ).
+
+      " User der Sperreintrag in Tabelle hat darf kein WI auf Status Completed haben
+      IF line_exists( lt_sww_head_obj[ top_wi_id = lv_top_wi_id wi_stat = 'COMPLETED' wi_aagent = <fs_lock_sig>-user_lock ] ).
+        lr_lock_helper->delete_entry_lock( iv_belnr = <fs_lock_sig>-belnr
+                                           iv_gjahr = <fs_lock_sig>-gjahr
+                                           iv_user  = <fs_lock_sig>-user_lock ).
+        DELETE TABLE lt_lock_sig FROM <fs_lock_sig>.
+      ENDIF.
+    ENDLOOP.
+
+    IF lt_lock_sig IS NOT INITIAL.
+      SELECT bname, name_text FROM user_addrp
+        INTO TABLE @DATA(lt_user_addrp)
+        FOR ALL ENTRIES IN @lt_lock_sig
+        WHERE bname = @lt_lock_sig-user_lock.
+
+      LOOP AT et_entityset ASSIGNING FIELD-SYMBOL(<fs_entityset>).
+        DATA(ls_lock_sig) = VALUE #( lt_lock_sig[ belnr = CONV re_belnr( <fs_entityset>-rechnungsnummer ) gjahr = CONV gjahr( <fs_entityset>-gjahr ) ] OPTIONAL ).
+        CHECK ls_lock_sig IS NOT INITIAL.
+        <fs_entityset>-istgesperrt      = abap_true.
+        <fs_entityset>-bearbeitertext   = VALUE #( lt_user_addrp[ bname = ls_lock_sig-user_lock ]-name_text OPTIONAL ).
+        <fs_entityset>-bearbeiternummer = ls_lock_sig-user_lock.
+      ENDLOOP.
+    ENDIF.
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZCL_Z_MM_WF_INVOICE_DPC_EXT->/IWBEP/IF_MGW_APPL_SRV_RUNTIME~GET_STREAM
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_ENTITY_NAME                 TYPE        STRING(optional)
+* | [--->] IV_ENTITY_SET_NAME             TYPE        STRING(optional)
+* | [--->] IV_SOURCE_NAME                 TYPE        STRING(optional)
+* | [--->] IT_KEY_TAB                     TYPE        /IWBEP/T_MGW_NAME_VALUE_PAIR(optional)
+* | [--->] IT_NAVIGATION_PATH             TYPE        /IWBEP/T_MGW_NAVIGATION_PATH(optional)
+* | [--->] IO_TECH_REQUEST_CONTEXT        TYPE REF TO /IWBEP/IF_MGW_REQ_ENTITY(optional)
+* | [<---] ER_STREAM                      TYPE REF TO DATA
+* | [<---] ES_RESPONSE_CONTEXT            TYPE        /IWBEP/IF_MGW_APPL_SRV_RUNTIME=>TY_S_MGW_RESPONSE_ENTITY_CNTXT
+* | [!CX!] /IWBEP/CX_MGW_BUSI_EXCEPTION
+* | [!CX!] /IWBEP/CX_MGW_TECH_EXCEPTION
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD /iwbep/if_mgw_appl_srv_runtime~get_stream.
+
+    DATA: ls_stream              TYPE ty_s_media_resource,
+          lt_content_bin         TYPE TABLE OF sdokcntbin,
+          ls_entity              TYPE zcl_z_mm_wf_invoice_mpc=>ts_docattachment,
+          lv_description         TYPE char60,
+          lv_createdon           TYPE char60,
+          lv_createdby           TYPE char60.
+
+    DATA: BEGIN OF ls_file_data,
+            mime_type TYPE string,
+            value     TYPE xstring,
+            filename  TYPE bitm_filename,
+          END OF ls_file_data.
+
+    DATA ls_header TYPE ihttpnvp.
+
+    io_tech_request_context->get_converted_keys( IMPORTING es_key_values = ls_entity ).
+
+   read_pdf_content(
+    EXPORTING
+      iv_archivid = ls_entity-archiveid
+      iv_docid = ls_entity-docid
+    IMPORTING
+      ev_mime_type = ls_file_data-mime_type
+      ev_filename = ls_file_data-filename
+      ev_value = ls_file_data-value
+      ev_description = lv_description
+      ev_createdby = lv_createdby
+      ev_createdon = lv_createdon
+   ).
+
+   MOVE-CORRESPONDING ls_file_data TO ls_stream.
+    ls_stream-mime_type = 'application/pdf'.
+
+    "HTTP Header Daten
+    ls_header-name = 'Content-Disposition'.
+    ls_header-value = 'inline;description="' && lv_description && '";createdby="' && lv_createdby && '";createdon="' && lv_createdon && '";filename="' && ls_file_data-filename && '";'.
+
+    set_header( is_header = ls_header ).
+
+
+    copy_data_to_ref( EXPORTING is_data = ls_stream CHANGING cr_data = er_stream ).
+
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Protected Method ZCL_Z_MM_WF_INVOICE_DPC_EXT->DOCATTACHMENTS_GET_ENTITY
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_ENTITY_NAME                 TYPE        STRING
+* | [--->] IV_ENTITY_SET_NAME             TYPE        STRING
+* | [--->] IV_SOURCE_NAME                 TYPE        STRING
+* | [--->] IT_KEY_TAB                     TYPE        /IWBEP/T_MGW_NAME_VALUE_PAIR
+* | [--->] IO_REQUEST_OBJECT              TYPE REF TO /IWBEP/IF_MGW_REQ_ENTITY(optional)
+* | [--->] IO_TECH_REQUEST_CONTEXT        TYPE REF TO /IWBEP/IF_MGW_REQ_ENTITY(optional)
+* | [--->] IT_NAVIGATION_PATH             TYPE        /IWBEP/T_MGW_NAVIGATION_PATH
+* | [<---] ER_ENTITY                      TYPE        ZCL_Z_MM_WF_INVOICE_MPC=>TS_DOCATTACHMENT
+* | [<---] ES_RESPONSE_CONTEXT            TYPE        /IWBEP/IF_MGW_APPL_SRV_RUNTIME=>TY_S_MGW_RESPONSE_ENTITY_CNTXT
+* | [!CX!] /IWBEP/CX_MGW_BUSI_EXCEPTION
+* | [!CX!] /IWBEP/CX_MGW_TECH_EXCEPTION
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD docattachments_get_entity.
+
+    DATA: ls_header      TYPE ihttpnvp,
+          lt_content_bin TYPE TABLE OF sdokcntbin,
+          ls_entity      TYPE zcl_z_mm_wf_invoice_mpc=>ts_docattachment,
+          lv_description TYPE char60,
+          lv_createdon   TYPE char60,
+          lv_createdby   TYPE char60.
+
+    DATA: BEGIN OF ls_file_data,
+            mime_type TYPE string,
+            value     TYPE xstring,
+            filename  TYPE bitm_filename,
+          END OF ls_file_data.
+
+    io_tech_request_context->get_converted_keys( IMPORTING es_key_values = ls_entity ).
+
+    IF ls_entity-archiveid IS NOT INITIAL.
+      read_pdf_content(
+        EXPORTING
+          iv_archivid    = ls_entity-archiveid
+          iv_docid       = ls_entity-docid
+        IMPORTING
+          ev_mime_type   = ls_file_data-mime_type
+          ev_filename    = ls_file_data-filename
+          ev_value       = ls_file_data-value
+          ev_description = lv_description
+          ev_createdby   = lv_createdby
+          ev_createdon   = lv_createdon
+      ).
+    ELSE.
+      REPLACE ALL OCCURRENCES OF '|' IN ls_entity-docid WITH ''.
+      read_note_content(
+        EXPORTING
+          iv_docid       = CONV #( ls_entity-docid )
+        IMPORTING
+          ev_mime_type   = ls_file_data-mime_type
+          ev_filename    = ls_file_data-filename
+          ev_value       = ls_file_data-value
+          ev_description = lv_description
+          ev_createdby   = lv_createdby
+          ev_createdon   = lv_createdon
+      ).
+    ENDIF.
+
+    er_entity-archiveid = ls_entity-archiveid.
+    er_entity-docid     = ls_entity-docid.
+    er_entity-value     = ls_file_data-value.
+    er_entity-filename  = ls_file_data-filename.
+    er_entity-mimetype  = ls_file_data-mime_type.
+
+
+    "HTTP Header Daten
+    ls_header-name  = 'Content-Disposition'.
+    ls_header-value = 'inline;description="' && lv_description && '";createdby="' && lv_createdby && '";createdon="' && lv_createdon && '";filename="' && ls_file_data-filename && '";'.
+
+    set_header( is_header = ls_header ).
+
+*      MOVE-CORRESPONDING ls_file_data TO ls_stream.
+*    ls_stream-mime_type = 'application/pdf'.
+*
+*    "HTTP Header Daten
+*    ls_header-name = 'Content-Disposition'.
+*    ls_header-value = 'inline;description="' && lv_description && '";createdby="' && lv_createdby && '";createdon="' && lv_createdon && '";filename="' && ls_file_data-filename && '";'.
+*
+*    set_header( is_header = ls_header ).
+*
+*
+*    copy_data_to_ref( EXPORTING is_data = ls_stream CHANGING cr_data = er_stream ).
+
+
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Static Private Method ZCL_Z_MM_WF_INVOICE_DPC_EXT=>READ_PDF
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_WORKITEMID                  TYPE        SWR_STRUCT-WORKITEMID
+* | [--->] IV_OBJECTID                    TYPE        TOAV0-OBJECT_ID
+* | [<-()] RV_GEN_LINK                    TYPE        STRING
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD read_pdf.
+
+    DATA: lt_connections  TYPE TABLE OF toav0,
+          lt_conn_by_year TYPE TABLE OF toav0,
+          lv_part_link    TYPE char1024,
+          lv_objectid     TYPE toav0-object_id,
+          lt_content_bin  TYPE TABLE OF sdokcntbin.
+    rv_gen_link = space.
+
+* 1: Alle Archivdaten lesen
+    DATA: lt_years        TYPE TABLE OF i,  " Interne Tabelle für Jahre
+          lv_year         TYPE i,            " Startjahr
+          lv_current_year TYPE i.
+*          lv_year_c       TYPE char4.   " Aktuelles Jahr
+
+    IF strlen( iv_objectid ) <= 10.
+      CALL FUNCTION 'ARCHIV_GET_CONNECTIONS'
+        EXPORTING
+          object_id     = iv_objectid
+        TABLES
+          connections   = lt_connections
+        EXCEPTIONS
+          nothing_found = 1
+          OTHERS        = 2.
+    ELSE.
+      lv_year = iv_objectid+10(4).
+      lv_current_year = sy-datum+0(4).
+*      IF lv_current_year <> lv_year.
+*        DO lv_current_year - lv_year + 1 TIMES.
+*          APPEND lv_year TO lt_years.
+*          lv_year = lv_year + 1.
+*        ENDDO.
+*      ELSE.
+*        APPEND lv_year TO lt_years.
+*      ENDIF.
+*      LOOP AT lt_years INTO lv_year.
+*        WRITE lv_year TO lv_year_c.
+*        CONCATENATE iv_objectid(10) lv_year_c INTO lv_objectid.
+*        CALL FUNCTION 'ARCHIV_GET_CONNECTIONS'
+*          EXPORTING
+*            object_id   = lv_objectid
+*          TABLES
+*            connections = lt_conn_by_year.
+*
+*        APPEND LINES OF lt_conn_by_year TO lt_connections.
+*      ENDLOOP.
+
+      WHILE lv_year <= lv_current_year.
+
+        lv_objectid = |{ iv_objectid(10) }{ lv_year }|.
+
+        CALL FUNCTION 'ARCHIV_GET_CONNECTIONS'
+          EXPORTING
+            object_id   = lv_objectid
+          TABLES
+            connections = lt_conn_by_year.
+
+        APPEND LINES OF lt_conn_by_year TO lt_connections.
+
+        lv_year = lv_year + 1.
+
+      ENDWHILE.
+    ENDIF.
+
+*    DESCRIBE TABLE lt_connections LINES DATA(lv_no_connections).
+
+*    IF lv_no_connections > 0.
+    IF lt_connections IS NOT INITIAL.
+      LOOP AT lt_connections INTO DATA(ls_connection).
+        CONCATENATE ls_connection-archiv_id ls_connection-arc_doc_id INTO lv_part_link SEPARATED BY '-'.
+        IF rv_gen_link IS INITIAL.
+          rv_gen_link = lv_part_link.
+        ELSE.
+          CONCATENATE rv_gen_link lv_part_link INTO rv_gen_link SEPARATED BY '|'.
+        ENDIF.
+      ENDLOOP.
+    ENDIF.
+
+    CONCATENATE rv_gen_link '#' INTO rv_gen_link.
+
+* 2: Kommentarnotizen lesen
+    DATA: lv_document_id  TYPE sofolenti1-doc_id.
+
+    DATA:
+      lv_return_code              TYPE  sy-subrc,  "Rückgabewert (0 - 1)
+*      lv_ifs_xml_container        TYPE  xstring,  "Containerdaten in XML Darstellung
+*      lv_ifs_xml_container_schema TYPE  xstring,  "Containerdaten in XML Schema
+*      lt_simple_container          TYPE TABLE OF swr_cont, " Einfacher Container (Name-Wert-Paare)
+*      ls_simple_container         TYPE swr_cont,
+*      ls_decision                 TYPE swr_cont,
+*      lt_message_lines            TYPE TABLE OF swr_messag, " Nachrichtenzeilen
+*      lt_message_struct            TYPE TABLE OF swr_mstruc, " Nachrichtenstruktur
+*      lt_subcontainer_bor_objects  TYPE TABLE OF swr_cont, " BOR-Referenzen im Container
+      lt_subcontainer_all_objects	TYPE TABLE OF	swr_cont,	 "Alle Objekt-Referenzen im Container
+      lt_wiid                     TYPE TABLE OF swr_struct-workitemid,
+*      lv_rechn                    TYPE sww_sont_part_key_1,
+*      lv_gjahr                    TYPE sww_sont_part_key_2,
+      lt_rel                      TYPE TABLE OF srgbtbrel,
+      lv_instid                   TYPE srgbtbrel-instid_a.
+
+*    lv_rechn = iv_objectid(10).
+*    lv_gjahr = iv_objectid+10(4).
+
+    SELECT wi_id FROM sww_wi2obj
+*      WHERE sont_key_part_1 = @lv_rechn
+*      AND sont_key_part_2 = @lv_gjahr
+      WHERE sont_key_part_1 = @iv_objectid(10)
+        AND sont_key_part_2 = @iv_objectid+10(4)
+      INTO TABLE @lt_wiid.
+
+    LOOP AT lt_wiid INTO DATA(l_wiid).
+      CALL FUNCTION 'SAP_WAPI_READ_CONTAINER'    "Container-Daten zum Einzelschritt-Item lesen
+        EXPORTING
+          workitem_id              = l_wiid
+*         LANGUAGE                 = SY-LANGU
+*         USER                     = SY-UNAME
+*         BUFFERED_ACCESS          = 'X'
+        IMPORTING
+          return_code              = lv_return_code
+        TABLES
+*         simple_container         = lt_simple_container
+*         message_lines            = lt_message_lines
+*         message_struct           = lt_message_struct
+*         subcontainer_bor_objects = lt_subcontainer_bor_objects
+          subcontainer_all_objects = lt_subcontainer_all_objects.
+
+      DATA lv_first_note_flag TYPE string.
+
+      IF lv_return_code = 0.
+        LOOP AT lt_subcontainer_all_objects INTO DATA(ls_subcontainer)
+          WHERE element = '_ATTACH_COMMENT_OBJECTS'.
+
+          lv_document_id = ls_subcontainer-value. "trimming
+
+          IF lv_first_note_flag IS INITIAL. "nur beim ersten Kommentar
+            CONCATENATE rv_gen_link lv_document_id INTO rv_gen_link.
+            lv_first_note_flag = abap_true.
+          ELSE.
+            FIND lv_document_id IN rv_gen_link.
+            IF sy-subrc <> 0.
+              CONCATENATE rv_gen_link lv_document_id INTO rv_gen_link SEPARATED BY '|'.
+            ENDIF.
+          ENDIF.
+
+          CLEAR: lv_document_id.
+
+        ENDLOOP.
+      ENDIF.
+    ENDLOOP.
+
+    "Notizen, die außerhalb vom WF erzeugt wurden
+    lv_instid = iv_objectid.
+    SELECT client, brelguid, instid_a, reltype, typeid_a, instid_b FROM srgbtbrel
+      WHERE reltype = 'NOTE'
+      AND typeid_a = 'BUS2081'
+      AND instid_a = @lv_instid
+    INTO CORRESPONDING FIELDS OF TABLE @lt_rel.
+
+    LOOP AT lt_rel INTO DATA(ls_rel).
+      lv_document_id = ls_rel-instid_b.
+      IF lv_first_note_flag IS INITIAL. "nur beim ersten Kommentar
+        CONCATENATE rv_gen_link lv_document_id INTO rv_gen_link.
+        lv_first_note_flag = abap_true.
+      ELSE.
+        FIND lv_document_id IN rv_gen_link.
+        IF sy-subrc <> 0.
+          CONCATENATE rv_gen_link lv_document_id INTO rv_gen_link SEPARATED BY '|'.
+        ENDIF.
+      ENDIF.
+    ENDLOOP.
+
+    "wenn es keine Anlagen gibt, Trennzeichen raus
+    IF rv_gen_link = '#'.
+      CLEAR rv_gen_link.
+    ENDIF.
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Private Method ZCL_Z_MM_WF_INVOICE_DPC_EXT->READ_NOTE_CONTENT
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_DOCID                       TYPE        SOFOLENTI1-DOC_ID
+* | [<---] EV_MIME_TYPE                   TYPE        STRING
+* | [<---] EV_VALUE                       TYPE        XSTRING
+* | [<---] EV_FILENAME                    TYPE        BITM_FILENAME
+* | [<---] EV_CREATEDON                   TYPE        CHAR60
+* | [<---] EV_DESCRIPTION                 TYPE        CHAR60
+* | [<---] EV_CREATEDBY                   TYPE        CHAR60
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD read_note_content.
+
+    DATA: lt_objcontent   TYPE STANDARD TABLE OF solisti1,
+          lt_objheader    TYPE STANDARD TABLE OF solisti1,
+          ls_doc_data     TYPE sofolenti1,
+          lv_text         TYPE string,
+          lt_doc_content  TYPE STANDARD TABLE OF soli-line,
+          it_print_params TYPE pri_params,
+          lv_bin_length   TYPE i,
+          lv_xstring_pdf  TYPE xstring.
+
+
+    CALL FUNCTION 'SO_DOCUMENT_READ_API1'
+      EXPORTING
+        document_id    = iv_docid
+      IMPORTING
+        document_data  = ls_doc_data
+      TABLES
+        object_content = lt_objcontent.
+
+    LOOP AT lt_objcontent INTO DATA(ls_objcontent).
+      CONCATENATE lv_text ls_objcontent-line INTO lv_text.
+    ENDLOOP.
+
+
+    CALL FUNCTION 'GET_PRINT_PARAMETERS'
+      EXPORTING
+        no_dialog              = abap_true
+      IMPORTING
+        out_parameters         = it_print_params
+      EXCEPTIONS
+        archive_info_not_found = 1
+        invalid_print_params   = 2
+        invalid_archive_params = 3
+        OTHERS                 = 4.
+
+    NEW-PAGE PRINT ON PARAMETERS it_print_params NO DIALOG NO-TITLE.
+    WRITE: / lv_text.
+    NEW-PAGE PRINT OFF.
+
+    COMMIT WORK.
+
+    CALL FUNCTION 'CONVERT_ABAPSPOOLJOB_2_PDF'
+      EXPORTING
+        src_spoolid              = CONV tsp01-rqident( sy-spono )
+        no_dialog                = abap_true
+        pdf_destination          = 'X' " xstring
+        get_size_from_format     = abap_true
+      IMPORTING
+        pdf_bytecount            = lv_bin_length
+        bin_file                 = lv_xstring_pdf
+      EXCEPTIONS
+        err_no_abap_spooljob     = 1
+        err_no_spooljob          = 2
+        err_no_permission        = 3
+        err_conv_not_possible    = 4
+        err_bad_destdevice       = 5
+        user_cancelled           = 6
+        err_spoolerror           = 7
+        err_temseerror           = 8
+        err_btcjob_open_failed   = 9
+        err_btcjob_submit_failed = 10
+        err_btcjob_close_failed  = 11
+        OTHERS                   = 12.
+
+    CALL FUNCTION 'CONVERT_DATE_TO_EXTERNAL'
+      EXPORTING
+        date_internal = ls_doc_data-creat_date
+      IMPORTING
+        date_external = ev_createdon.
+
+    ev_mime_type = ''.
+    ev_value = lv_xstring_pdf.
+    CONCATENATE ls_doc_data-obj_descr '.pdf' INTO ev_filename.
+    ev_description = ls_doc_data-obj_descr.
+    ev_createdby = ls_doc_data-creat_fnam.
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Protected Method ZCL_Z_MM_WF_INVOICE_DPC_EXT->CHECKWIS_GET_ENTITY
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_ENTITY_NAME                 TYPE        STRING
+* | [--->] IV_ENTITY_SET_NAME             TYPE        STRING
+* | [--->] IV_SOURCE_NAME                 TYPE        STRING
+* | [--->] IT_KEY_TAB                     TYPE        /IWBEP/T_MGW_NAME_VALUE_PAIR
+* | [--->] IO_REQUEST_OBJECT              TYPE REF TO /IWBEP/IF_MGW_REQ_ENTITY(optional)
+* | [--->] IO_TECH_REQUEST_CONTEXT        TYPE REF TO /IWBEP/IF_MGW_REQ_ENTITY(optional)
+* | [--->] IT_NAVIGATION_PATH             TYPE        /IWBEP/T_MGW_NAVIGATION_PATH
+* | [<---] ER_ENTITY                      TYPE        ZCL_Z_MM_WF_INVOICE_MPC=>TS_CHECKWI
+* | [<---] ES_RESPONSE_CONTEXT            TYPE        /IWBEP/IF_MGW_APPL_SRV_RUNTIME=>TY_S_MGW_RESPONSE_ENTITY_CNTXT
+* | [!CX!] /IWBEP/CX_MGW_BUSI_EXCEPTION
+* | [!CX!] /IWBEP/CX_MGW_TECH_EXCEPTION
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+METHOD checkwis_get_entity.
+  DATA(lv_wiid) = CONV sww_wiid( it_key_tab[ 1 ]-value ).
+  er_entity-wireleased = check_wi_released( lv_wiid ).
+  er_entity-workitemnummer = lv_wiid.
+ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Private Method ZCL_Z_MM_WF_INVOICE_DPC_EXT->CHECK_WI_RELEASED
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_WI_ID                       TYPE        SWW_WIID
+* | [<-()] RV_FLAG                        TYPE        ABAP_BOOL
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+METHOD check_wi_released.
+  rv_flag = abap_true.
+  SELECT SINGLE @abap_true FROM swwwihead
+   WHERE ( wi_stat = 'READY' OR wi_stat = 'SELECTED' )
+     AND ( wfd_id = 'WS00800303' OR wfd_id = 'WS00800238' )
+     AND wi_type = 'W'
+     AND wi_id = @iv_wi_id
+     INTO @DATA(lv_flag).
+
+  IF lv_flag = abap_true.
+    rv_flag = abap_false. "In Selektion gefunden, daher noch nicht freigegeben
+    return.
+  ENDIF.
+
+  SELECT SINGLE @abap_true
+    FROM swwwihead AS a
+    INNER JOIN swwwideadl AS b
+    ON  b~wi_id = a~wi_id
+    AND b~wi_dsd LE @sy-datum
+   WHERE wi_stat = 'WAITING'
+     AND ( wfd_id = 'WS00800303' OR wfd_id = 'WS00800238' )
+     AND wi_type = 'W'
+     AND a~wi_id = @iv_wi_id
+     INTO @lv_flag.
+
+  IF lv_flag = abap_true.
+    rv_flag = abap_false.
+  ENDIF.
+ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Static Private Method ZCL_Z_MM_WF_INVOICE_DPC_EXT=>READ_PDF_CONTENT
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_ARCHIVID                    TYPE        STRING
+* | [--->] IV_DOCID                       TYPE        STRING
+* | [<---] EV_MIME_TYPE                   TYPE        STRING
+* | [<---] EV_VALUE                       TYPE        XSTRING
+* | [<---] EV_FILENAME                    TYPE        BITM_FILENAME
+* | [<---] EV_CREATEDON                   TYPE        CHAR60
+* | [<---] EV_DESCRIPTION                 TYPE        CHAR60
+* | [<---] EV_CREATEDBY                   TYPE        CHAR60
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD read_pdf_content.
+
+    DATA: lv_archivid            TYPE saearchivi,
+          lv_docid               TYPE saeardoid,
+          lt_content_bin         TYPE TABLE OF sdokcntbin,
+          lv_description_encoded TYPE savwctxt-fieldcont,
+          lv_objecttext          TYPE savwctxt-fieldcont.
+
+    lv_archivid = iv_archivid.
+    lv_docid = iv_docid.
+
+    CALL FUNCTION 'SCMS_DOC_READ'
+      EXPORTING
+        stor_cat    = space
+        crep_id     = lv_archivid
+        doc_id      = lv_docid
+      TABLES
+        content_bin = lt_content_bin.
+
+    DESCRIBE TABLE lt_content_bin LINES DATA(lv_lines).
+    DATA(lv_input_length) = lv_lines * sy-tleng.
+
+    CALL FUNCTION 'SCMS_BINARY_TO_XSTRING'
+      EXPORTING
+        input_length = lv_input_length
+      IMPORTING
+        buffer       = ev_value
+      TABLES
+        binary_tab   = lt_content_bin.
+
+    " File Informationen holen
+    SELECT sap_object, object_id, archiv_id ,arc_doc_id, ar_object, ar_date FROM toa01 INTO @DATA(ls_toa01) WHERE arc_doc_id = @lv_docid AND archiv_id = @lv_archivid.
+    ENDSELECT.
+
+    CALL FUNCTION 'CONVERT_DATE_TO_EXTERNAL'
+      EXPORTING
+        date_internal = ls_toa01-ar_date
+      IMPORTING
+        date_external = ev_createdon.
+
+    SELECT arc_doc_id, filename, descr, creator, creatime FROM toaat INTO @DATA(ls_toaat) WHERE arc_doc_id = @lv_docid.
+    ENDSELECT.
+    IF ls_toaat-filename  IS NOT INITIAL.
+      ev_filename = ls_toaat-filename.
+    ELSE.
+      ev_filename = 'Anlage.pdf'.
+    ENDIF.
+
+    IF ls_toaat-descr IS NOT INITIAL.
+      ev_description = ls_toaat-descr.
+      ev_createdby = ls_toaat-creator.
+    ELSE.
+
+      SELECT ar_object, language, objecttext FROM toasp INTO @DATA(ls_toasp) WHERE ar_object = @ls_toa01-ar_object AND language = 'D'.
+      ENDSELECT.
+
+      ev_description = ls_toasp-objecttext.
+    ENDIF.
+
+    lv_objecttext = ev_description.
+    CALL FUNCTION 'WWW_URLENCODE'
+      EXPORTING
+        value         = lv_objecttext
+      IMPORTING
+        value_encoded = lv_description_encoded.
+
+    ev_description = lv_description_encoded.
+
+    REPLACE ALL OCCURRENCES OF '+' IN ev_description WITH '%20'.
+
+  ENDMETHOD.
+ENDCLASS.

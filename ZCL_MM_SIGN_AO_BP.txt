@@ -1,0 +1,1084 @@
+class ZCL_MM_SIGN_AO_BP definition
+  public
+  final
+  create public .
+
+public section.
+
+  interfaces ZIF_SIGN_HANDLER .
+
+  constants MC_FILE_TYPE_PDF type TOADD-DOC_TYPE value 'PDF' ##NO_TEXT.
+  constants MC_ARCHIVE_SAP_OBJECT type SWO_OBJTYP value 'BUS2012' ##NO_TEXT.   "TBD: Anpassen für Rechnungsplan
+  constants MC_AR_OBJECT_SIGNATURE type SAEOBJART value 'ZLHMMRAO' ##NO_TEXT.   "TBD: Anpassen für Rechnungsplan
+  constants MC_ZSIGN_TYPE type ZSIGN_TYPE value 'MKRWMMAOBP' ##NO_TEXT.
+  constants MC_STEP1 type Z_MM_PROCESS_STEP value '001' ##NO_TEXT. "Feststellung
+  constants MC_STEP2 type Z_MM_PROCESS_STEP value '002' ##NO_TEXT. "Anordnung
+  constants MC_STEP3 type Z_MM_PROCESS_STEP value '003' ##NO_TEXT. "Kasse
+
+  methods CONSTRUCTOR
+    importing
+      !IV_BELNR type RE_BELNR
+      !IV_GJAHR type GJAHR
+      !IV_PROCESS_STEP type Z_MM_PROCESS_STEP
+      !IV_CREATED_TIME type TIMESTAMP .
+  methods REJECT .
+  methods SET_SIGNED .
+  methods WRITE_PDF_TO_ARCHIVE
+    importing
+      !IV_PDF_XSTRING type XSTRING
+    returning
+      value(RS_DOCUMENT) type TOADT
+    raising
+      CX_DS_MESSAGE .
+  methods CREATE_ZSIGN_DOCUMENT
+    importing
+      !IV_PREVIOUS_ITEM_ID type ZSIGN_ID optional
+    returning
+      value(R) type ref to ZCL_SIGN_MAIN .
+  methods SET_PDF_CONTENT
+    importing
+      !IV_CONTENT type XSTRINGVAL .
+  methods GET_DATA
+    returning
+      value(R) type ZMM_SIGNATURE .
+  class-methods CREATE_NEW
+    importing
+      !IV_BELNR type RE_BELNR
+      !IV_GJAHR type GJAHR
+      !IV_PROCESS_STEP type Z_MM_PROCESS_STEP
+      !IV_WI_ID type SWW_WIID optional
+    returning
+      value(R) type ref to ZCL_MM_SIGN_AO_BP .
+  class-methods GET_INSTANCE
+    importing
+      !IV_BELNR type RE_BELNR
+      !IV_GJAHR type GJAHR
+      !IV_PROCESS_STEP type Z_MM_PROCESS_STEP
+    returning
+      value(R) type ref to ZCL_MM_SIGN_AO_BP .
+  class-methods GET_INSTANCE_LATEST4BELNR_YEAR
+    importing
+      !IV_BELNR type RE_BELNR
+      !IV_GJAHR type GJAHR
+    returning
+      value(R) type ref to ZCL_MM_SIGN_AO_BP .
+  class-methods RAISE_FROM_SY
+    raising
+      CX_DS_MESSAGE .
+  class-methods IDENTIFY_WORKITEM
+    importing
+      !IV_BELNR type RE_BELNR
+      !IV_PROCESS_STEP type Z_MM_PROCESS_STEP
+    returning
+      value(R) type SWW_WIID .
+  PROTECTED SECTION.
+private section.
+
+  data MS_DATA type ZMM_SIGNATURE .
+
+  methods IS_RELEASE_IMMEDIATELY
+    importing
+      !IV_BELNR type EBELN
+    returning
+      value(R) type ABAP_BOOL .
+  methods GET_ARCHIV_ID
+    returning
+      value(R) type SAEARCHIVI .
+  methods GET_EXTERNAL_ID
+    returning
+      value(R) type ZSIGN_EXTERNAL_KEY .
+  methods GET_GROSS_AMOUNT
+    returning
+      value(R) type RMWWR .
+  methods SET_WORKITEM .
+  methods SET_WORKITEM_DONE
+    importing
+      !IV_COMMENT type ZSIGN_COMMENT
+    raising
+      CX_DS_MESSAGE .
+  methods SET_WORKITEM_REJECTED
+    importing
+      !IV_COMMENT type ZSIGN_COMMENT
+    raising
+      CX_DS_MESSAGE .
+  methods SET_WORKITEM_STATUS
+    importing
+      !IV_STATUS type SWR_WISTAT-STATUS .
+  methods LOAD_DATA .
+  methods UPDATE .
+  class-methods CANCEL_OLD_ITEMS_IF_EXIST
+    importing
+      !IV_BELNR type RE_BELNR
+      !IV_GJAHR type GJAHR .
+ENDCLASS.
+
+
+
+CLASS ZCL_MM_SIGN_AO_BP IMPLEMENTATION.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Static Public Method ZCL_MM_SIGN_AO_BP=>CREATE_NEW
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_BELNR                       TYPE        RE_BELNR
+* | [--->] IV_GJAHR                       TYPE        GJAHR
+* | [--->] IV_PROCESS_STEP                TYPE        Z_MM_PROCESS_STEP
+* | [--->] IV_WI_ID                       TYPE        SWW_WIID(optional)
+* | [<-()] R                              TYPE REF TO ZCL_MM_SIGN_AO_BP
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD create_new.
+    "Erzeugt einen neuen Datensatz und storniert noch offene zur gleichen Belegnummer+Jahr
+    DATA: lv_wi_not_found TYPE abap_bool VALUE abap_false,
+          lx_zmm_err      TYPE bapi_msg,
+          lt_range_stat   TYPE RANGE OF sww_wistat.
+
+    CHECK iv_belnr IS NOT INITIAL.
+*PJ, 19.08.24: IV_GJAHR brauchen wir nicht
+*    CHECK iv_gjahr IS NOT INITIAL.
+    CHECK iv_process_step IS NOT INITIAL.
+
+    "Noch offene Vorgänge stornieren
+    IF iv_process_step = mc_step1.
+      cancel_old_items_if_exist( iv_belnr = iv_belnr iv_gjahr = iv_gjahr ).
+    ENDIF.
+
+    "Neuen Vorgang anlegen
+    GET TIME STAMP FIELD DATA(now).
+
+    APPEND VALUE #( sign = 'I' option = 'EQ' low = 'READY' ) TO lt_range_stat.
+    APPEND VALUE #( sign = 'I' option = 'EQ' low = 'SELECTED' ) TO lt_range_stat.
+    APPEND VALUE #( sign = 'I' option = 'EQ' low = 'WAITING' ) TO lt_range_stat.
+
+    IF iv_wi_id IS SUPPLIED.
+      lv_wi_not_found = abap_true.
+      DO 10 TIMES.
+        SELECT SINGLE a~wi_id
+          INTO @DATA(lv_wi_id)
+          FROM sww_wi2obj AS a
+          INNER JOIN swwwihead AS b ON b~wi_id = a~wi_id
+          WHERE a~sont_key_part_1 = @iv_belnr
+*          AND   a~sont_key_part_2 = @iv_gjahr
+          AND   b~wi_type         = 'W'
+          AND   b~wi_stat         IN @lt_range_stat
+          AND   b~wi_id           <> @iv_wi_id.
+
+        IF lv_wi_id IS INITIAL.
+          WAIT UP TO 1 SECONDS.
+        ELSE.
+          lv_wi_not_found = abap_false.
+          EXIT.
+        ENDIF.
+      ENDDO.
+    ENDIF.
+
+    IF lv_wi_not_found = abap_true.
+      MESSAGE e010(zmm) WITH iv_belnr iv_gjahr iv_process_step INTO lx_zmm_err.
+      UPDATE zmm_signature SET error_msg = lx_zmm_err
+        WHERE belnr        = iv_belnr
+        AND   gjahr        = iv_gjahr
+        AND   process_step = iv_process_step.
+      RAISE EXCEPTION TYPE /iwbep/cx_mgw_busi_exception
+        EXPORTING
+          textid  = /iwbep/cx_mgw_busi_exception=>business_error
+          message = lx_zmm_err.
+    ENDIF.
+
+    DATA(new_dataset) = VALUE zmm_signature(
+        belnr           = iv_belnr
+        gjahr           = iv_gjahr
+        process_step    = iv_process_step
+        created_time    = now
+        created_by      = sy-uname ).
+
+    INSERT zmm_signature FROM new_dataset.
+
+    IF sy-subrc = 0.
+      COMMIT WORK AND WAIT.
+      r = get_instance(
+        iv_belnr        = iv_belnr
+        iv_gjahr        = iv_gjahr
+        iv_process_step = iv_process_step ).
+    ELSE.
+      ROLLBACK WORK.
+      "Fehler ausgeben
+      RETURN.
+    ENDIF.
+
+    "Workitem ermitteln
+    "r->set_workitem( ).
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZCL_MM_SIGN_AO_BP->CONSTRUCTOR
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_BELNR                       TYPE        RE_BELNR
+* | [--->] IV_GJAHR                       TYPE        GJAHR
+* | [--->] IV_PROCESS_STEP                TYPE        Z_MM_PROCESS_STEP
+* | [--->] IV_CREATED_TIME                TYPE        TIMESTAMP
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD constructor.
+    "PJ: 23.08.24, GJahr check ausschalten
+    CHECK iv_belnr IS NOT INITIAL AND iv_process_step IS NOT INITIAL AND iv_created_time IS NOT INITIAL.
+    "CHECK iv_belnr IS NOT INITIAL AND iv_gjahr IS NOT INITIAL AND iv_process_step IS NOT INITIAL AND iv_created_time IS NOT INITIAL.
+
+    ms_data = VALUE #(
+        belnr = iv_belnr
+        gjahr = '0000'
+        process_step = iv_process_step
+        created_time = iv_created_time ).
+
+    load_data( ).
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZCL_MM_SIGN_AO_BP->CREATE_ZSIGN_DOCUMENT
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_PREVIOUS_ITEM_ID            TYPE        ZSIGN_ID(optional)
+* | [<-()] R                              TYPE REF TO ZCL_SIGN_MAIN
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD create_zsign_document.
+    "Erstellt neuen Vorgang in generischer Signatur-Lösung
+
+    TRY.
+        "Neuen Signatur-Vorgang anlegen
+        r = zcl_sign_main=>create_new(
+            iv_external_id = get_external_id( )
+            iv_filename = ''
+            iv_previous_item_id = ms_data-sign_document_id
+            iv_source = 'GENERATED'
+            iv_type = mc_zsign_type ).
+
+        "ID in eigene DB übernehmen
+        ms_data-sign_document_id = r->get_data( )-id.
+        update( ).
+
+        "TBD: Je nach Prozessschritt Properties setzen
+
+        "Visuelle Attribute für die Signatur setzen
+        r->set_visual_properties(
+          iv_visual   = abap_true
+          iv_auto_pos = abap_false
+          iv_xpos     = 328
+          iv_ypos     = 485 "404
+          iv_page     = 1
+          iv_signer   = CONV #( sy-uname )
+          iv_additional_text = 'Prüfung 1' ).
+
+      CATCH cx_ds_message.
+        "...
+    ENDTRY.
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Private Method ZCL_MM_SIGN_AO_BP->GET_ARCHIV_ID
+* +-------------------------------------------------------------------------------------------------+
+* | [<-()] R                              TYPE        SAEARCHIVI
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD get_archiv_id.
+    "20240221_MR(GCC): Je System das richtige Archiv ermitteln
+    r = COND #( WHEN sy-sysid = 'FC0' THEN 'YF'
+                WHEN sy-sysid = 'FK0' THEN 'YF'
+                WHEN sy-sysid = 'FP0' THEN '' ).
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Private Method ZCL_MM_SIGN_AO_BP->GET_EXTERNAL_ID
+* +-------------------------------------------------------------------------------------------------+
+* | [<-()] R                              TYPE        ZSIGN_EXTERNAL_KEY
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD get_external_id.
+    "Verbund aus Prozessschritt, Belegnummer und Geschäftsjahr
+    r = |{ ms_data-process_step }{ ms_data-belnr }{ ms_data-gjahr }|.
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Private Method ZCL_MM_SIGN_AO_BP->GET_GROSS_AMOUNT
+* +-------------------------------------------------------------------------------------------------+
+* | [<-()] R                              TYPE        RMWWR
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD get_gross_amount.
+    "Ermittlung des Rechnungsbetrags - Hilfsmethode für Prüfung, ob Benutzer signieren darf
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Static Public Method ZCL_MM_SIGN_AO_BP=>GET_INSTANCE
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_BELNR                       TYPE        RE_BELNR
+* | [--->] IV_GJAHR                       TYPE        GJAHR
+* | [--->] IV_PROCESS_STEP                TYPE        Z_MM_PROCESS_STEP
+* | [<-()] R                              TYPE REF TO ZCL_MM_SIGN_AO_BP
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD get_instance.
+    "Ermittelt zu den drei Schlüsselbestandeteilen den aktuell gültigen Datensatz
+
+    SELECT *
+     UP TO 1 ROWS
+      FROM zmm_signature
+      INTO @DATA(matched_entry)
+     WHERE belnr = @iv_belnr
+"       AND gjahr = @iv_gjahr
+       AND process_step = @iv_process_step
+     ORDER BY created_time DESCENDING.
+    ENDSELECT.
+
+    r = NEW #(
+        iv_belnr = matched_entry-belnr
+        iv_gjahr = matched_entry-gjahr
+        iv_process_step = matched_entry-process_step
+        iv_created_time = matched_entry-created_time ).
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Static Public Method ZCL_MM_SIGN_AO_BP=>ZIF_SIGN_HANDLER~GET_INSTANCE_BY_EXT_ID
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_EXTERNAL_ID                 TYPE        ZSIGN_EXTERNAL_KEY
+* | [<-()] R                              TYPE REF TO ZIF_SIGN_HANDLER
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD zif_sign_handler~get_instance_by_ext_id.
+    "Ermittelt passende Instanz zu externem Schlüssel, wird für flexiblen Ansatz in zsign_document benötigt
+    CHECK iv_external_id IS NOT INITIAL.
+
+    r = get_instance(
+          iv_process_step = iv_external_id(3)
+          iv_belnr        = CONV #( iv_external_id+3(10) )
+          iv_gjahr        = CONV #( iv_external_id+13(4) ) ).
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZCL_MM_SIGN_AO_BP->ZIF_SIGN_HANDLER~HANDLE_SIGNATURE_CREATED
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_SIGNING_USER                TYPE        UNAME
+* | [--->] IV_NEW_PDF_CONTENT             TYPE        XSTRINGVAL
+* | [--->] IV_COMMENT                     TYPE        ZSIGN_COMMENT(optional)
+* | [--->] IS_SIGNATURE                   TYPE        ZSIGN_ST_SIGNATURE(optional)
+* | [--->] IV_DOCID                       TYPE        ZSIGN_ID
+* | [!CX!] CX_DS_MESSAGE
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD zif_sign_handler~handle_signature_created.
+    "Handler wird direkt nach dem Signieren & Genehmigen in der App aufgerufen
+
+    DATA next TYPE REF TO zcl_mm_sign_ao_bp.
+
+    "tbd: Prüfungen durchlaufen
+
+
+    "Je nach Prozessschritt weiterverfahren
+    CASE ms_data-process_step.
+
+      WHEN mc_step1. "Feststellung -> zu Anordnung
+
+        "Persistenzvorgang bei direkt zu verbuchenden Buchungskreisen
+        IF is_release_immediately( iv_belnr = ms_data-belnr ).
+          "Signiertes PDF ermitteln
+          DATA(document_content) = NEW zcl_sign_main( ms_data-sign_document_id )->get_document_content( ).
+
+          "Signiertes Dokument archivieren
+          write_pdf_to_archive( document_content ).
+        ENDIF.
+
+        "Workitem ermitteln
+        set_workitem( ).
+
+        "Workitem abschließen
+        set_workitem_done( iv_comment = iv_comment ).
+
+        "Vorgang als signiert kennzeichnen
+        set_signed( ).
+
+        "20240627_MR(GCC): ZSIGN_DOCUMENT auf "done" setzen
+*        NEW zcl_sign_main( ms_data-sign_document_id )->set_done( ).
+
+        "Neuen Vorgang erstellen
+        next = create_new(
+            iv_belnr        = ms_data-belnr
+            iv_gjahr        = ms_data-gjahr
+            iv_process_step = mc_step2
+            iv_wi_id        = ms_data-workitem ).
+
+        "signiertes PDF anhängen (zwischenspeichern)
+        next->set_pdf_content( iv_new_pdf_content ).
+
+        "Position der visuellen Signatur setzen
+        DATA(sign_document) = NEW zcl_sign_main( next->get_data( )-sign_document_id ).
+        sign_document->set_visual_properties(
+          EXPORTING
+            iv_visual          = abap_true
+            iv_auto_pos        = abap_false
+            iv_xpos            = 328
+            iv_ypos            = 365
+            iv_page            = 1
+            iv_signer          = ''
+            iv_additional_text = 'Prüfung 2' ).
+
+
+      WHEN mc_step2. "Anordnung -> zu Kasse
+
+        "Workitem ermitteln
+        set_workitem( ).
+
+        "Workitem abschließen
+        set_workitem_done( iv_comment = iv_comment ).
+
+        "Vorgang als signiert kennzeichnen
+        set_signed( ).
+
+        "20240627_MR(GCC): ZSIGN_DOCUMENT auf "done" setzen
+*        NEW zcl_sign_main( ms_data-sign_document_id )->set_done( ).
+
+        "Neuen Vorgang erstellen
+        next = create_new(
+            iv_belnr        = ms_data-belnr
+            iv_gjahr        = ms_data-gjahr
+            iv_process_step = mc_step3
+            iv_wi_id        = ms_data-workitem ).
+
+        "signiertes PDF anhängen (zwischenspeichern)
+        next->set_pdf_content( iv_new_pdf_content ).
+
+    ENDCASE.
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZCL_MM_SIGN_AO_BP->ZIF_SIGN_HANDLER~IS_USER_ALLOWED_TO_SIGN
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_SIGNER                      TYPE        UNAME
+* | [<-()] R                              TYPE        ABAP_BOOL
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD zif_sign_handler~is_user_allowed_to_sign.
+    "Prüfung, ob der Benutzer die AO zum Vorgang genehmigen darf
+    "Geprüft wird Rechnugnshöhe, ...
+
+
+    "Vorerst immer true
+    r = abap_true.
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Static Public Method ZCL_MM_SIGN_AO_BP=>RAISE_FROM_SY
+* +-------------------------------------------------------------------------------------------------+
+* | [!CX!] CX_DS_MESSAGE
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD raise_from_sy.
+    "Hilfsmethode
+    RAISE EXCEPTION TYPE cx_ds_message
+      EXPORTING
+        msgid = sy-msgid
+        msgno = sy-msgno
+        msgty = sy-msgty
+        msgv1 = sy-msgv1
+        msgv2 = sy-msgv2
+        msgv3 = sy-msgv3
+        msgv4 = sy-msgv4.
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZCL_MM_SIGN_AO_BP->REJECT
+* +-------------------------------------------------------------------------------------------------+
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD reject.
+    "Ablehnung -> Vorgang damit abgebrochen, auch in ZSIGN_DOCUMENT
+    ms_data-rejected = abap_true.
+    update( ).
+
+    IF ms_data-sign_document_id IS NOT INITIAL.
+      NEW zcl_sign_main( ms_data-sign_document_id )->set_done( ).
+    ENDIF.
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZCL_MM_SIGN_AO_BP->SET_SIGNED
+* +-------------------------------------------------------------------------------------------------+
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD set_signed.
+    "Kennzeichnung als Signiert in eigener DB und ZSIGN_DOCUMENT
+    ms_data-signed = abap_true.
+    update( ).
+    IF ms_data-sign_document_id IS NOT INITIAL.
+      NEW zcl_sign_main( ms_data-sign_document_id )->set_done( ).
+    ENDIF.
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZCL_MM_SIGN_AO_BP->WRITE_PDF_TO_ARCHIVE
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_PDF_XSTRING                 TYPE        XSTRING
+* | [<-()] RS_DOCUMENT                    TYPE        TOADT
+* | [!CX!] CX_DS_MESSAGE
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD write_pdf_to_archive.
+    "Speicherung des vollständig signierten PDFs im Archiv
+    "als Anhang zum Rechnungsbeleg
+
+    DATA lt_pdf_data TYPE TABLE OF tbl1024.
+    DATA output_length TYPE i.
+    DATA input_length TYPE num12.
+
+    CHECK iv_pdf_xstring IS NOT INITIAL.
+
+    CALL FUNCTION 'SCMS_XSTRING_TO_BINARY'
+      EXPORTING
+        buffer        = iv_pdf_xstring
+      IMPORTING
+        output_length = output_length
+      TABLES
+        binary_tab    = lt_pdf_data.
+
+    MOVE output_length TO input_length.
+
+    CALL FUNCTION 'ARCHIV_CREATE_TABLE'
+      EXPORTING
+        ar_object                = mc_ar_object_signature
+        object_id                = CONV saeobjid( |{ ms_data-belnr }| )
+        sap_object               = mc_archive_sap_object
+*       vscan_profile            =
+        flength                  = input_length
+      IMPORTING
+        outdoc                   = rs_document
+      TABLES
+        binarchivobject          = lt_pdf_data
+      EXCEPTIONS
+        error_archiv             = 1
+        error_communicationtable = 2
+        error_connectiontable    = 3
+        error_kernel             = 4
+        error_parameter          = 5
+        error_user_exit          = 6
+        error_mandant            = 7
+        blocked_by_policy        = 8
+        OTHERS                   = 9.
+    IF sy-subrc <> 0.
+      "MESSAGE e009(z_itm_vim_signature) INTO DATA(msg).
+      "raise_from_sy( ).
+    ENDIF.
+
+    "Verknüpfung in Vorgang auf DB vermerken
+    ms_data-arc_doc_id = rs_document-arc_doc_id.
+    ms_data-archiv_id = get_archiv_id( ).
+    update( ).
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Private Method ZCL_MM_SIGN_AO_BP->LOAD_DATA
+* +-------------------------------------------------------------------------------------------------+
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD load_data.
+    "Ermittelt Daten zum vollsätndigen Schlüssel der Instanz
+    SELECT *
+     UP TO 1 ROWS
+      FROM zmm_signature
+      INTO @ms_data
+     WHERE belnr = @ms_data-belnr
+ "      AND gjahr = @ms_data-gjahr
+       AND process_step = @ms_data-process_step
+     ORDER BY created_time DESCENDING.
+    ENDSELECT.
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Private Method ZCL_MM_SIGN_AO_BP->UPDATE
+* +-------------------------------------------------------------------------------------------------+
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD update.
+    GET TIME STAMP FIELD DATA(now).
+    ms_data-changed_by = sy-uname.
+    ms_data-changed_time = now.
+
+    MODIFY zmm_signature FROM ms_data.
+    IF sy-subrc = 0.
+      COMMIT WORK AND WAIT.
+    ELSE.
+      ROLLBACK WORK.
+      "tbd: exception werfen
+    ENDIF.
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Private Method ZCL_MM_SIGN_AO_BP->SET_WORKITEM
+* +-------------------------------------------------------------------------------------------------+
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD set_workitem.
+
+    ms_data-workitem = identify_workitem( iv_belnr        = ms_data-belnr
+                                          iv_process_step = ms_data-process_step ).
+
+    update( ).
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZCL_MM_SIGN_AO_BP->SET_PDF_CONTENT
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_CONTENT                     TYPE        XSTRINGVAL
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD set_pdf_content.
+    "Überträgt das PDF an den ZSIGN_DOCUMENT Vorgang
+    DATA sign_document TYPE REF TO zcl_sign_main.
+
+    IF ms_data-sign_document_id IS INITIAL.
+      sign_document = create_zsign_document( ).
+    ELSE.
+      sign_document = NEW #( ms_data-sign_document_id ).
+    ENDIF.
+
+    sign_document->set_document_content( iv_content ).
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZCL_MM_SIGN_AO_BP->GET_DATA
+* +-------------------------------------------------------------------------------------------------+
+* | [<-()] R                              TYPE        ZMM_SIGNATURE
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD get_data.
+    r = ms_data.
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Static Public Method ZCL_MM_SIGN_AO_BP=>GET_INSTANCE_LATEST4BELNR_YEAR
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_BELNR                       TYPE        RE_BELNR
+* | [--->] IV_GJAHR                       TYPE        GJAHR
+* | [<-()] R                              TYPE REF TO ZCL_MM_SIGN_AO_BP
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD get_instance_latest4belnr_year.
+    "Ermittelt aktuellsten Vorgang zu Belegnummer und Jahr
+
+    SELECT *
+      FROM zmm_signature
+     WHERE belnr = @iv_belnr
+"       AND gjahr = @iv_gjahr
+     ORDER BY created_time DESCENDING
+      INTO @DATA(latest_entry)
+        UP TO 1 ROWS .
+    ENDSELECT.
+
+    r = NEW zcl_mm_sign_ao_bp(
+        iv_belnr = latest_entry-belnr
+        iv_gjahr = latest_entry-gjahr
+        iv_process_step = latest_entry-process_step
+        iv_created_time = latest_entry-created_time ).
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Static Private Method ZCL_MM_SIGN_AO_BP=>CANCEL_OLD_ITEMS_IF_EXIST
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_BELNR                       TYPE        RE_BELNR
+* | [--->] IV_GJAHR                       TYPE        GJAHR
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD cancel_old_items_if_exist.
+    "Prüft, ob zu Belegnummer und Jahr noch alte Vorgänge vorhanden sind
+    "und storniert diese
+
+    SELECT *
+      FROM zmm_signature
+     WHERE belnr = @iv_belnr
+       AND gjahr = @iv_gjahr
+       AND rejected = @space
+       AND signed = @space
+      INTO TABLE @DATA(old_items).
+
+    LOOP AT old_items REFERENCE INTO DATA(old_item).
+      DATA(item) = NEW zcl_mm_sign_ao_bp(
+          iv_belnr = old_item->belnr
+          iv_gjahr = old_item->gjahr
+          iv_process_step = old_item->process_step
+          iv_created_time = old_item->created_time ).
+      item->reject( ).
+      FREE item.
+    ENDLOOP.
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Static Public Method ZCL_MM_SIGN_AO_BP=>IDENTIFY_WORKITEM
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_BELNR                       TYPE        RE_BELNR
+* | [--->] IV_PROCESS_STEP                TYPE        Z_MM_PROCESS_STEP
+* | [<-()] R                              TYPE        SWW_WIID
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD identify_workitem.
+    "Anhand der Workflow-Tabellen das passende Workitem ermitteln
+    "PJ, 23.08.24: Keinen Check auf das GJahr, da irrelevant für RP
+    "CHECK iv_belnr IS NOT INITIAL AND iv_gjahr IS NOT INITIAL.
+    TYPES: BEGIN OF ty_sww,
+             wi_id      TYPE sww_wiid,
+             wi_type    TYPE sww_witype,
+             wi_stat    TYPE sww_wistat,
+             wi_rh_task TYPE sww_task,
+             top_wi_id  TYPE swfrtwiid,
+           END OF ty_sww.
+
+    DATA: lt_sww     TYPE STANDARD TABLE OF ty_sww,
+          lt_sww_f   TYPE STANDARD TABLE OF ty_sww,
+          lt_sww_w   TYPE STANDARD TABLE OF ty_sww,
+          lt_sww_w1  TYPE STANDARD TABLE OF ty_sww,
+          lt_sww_w2  TYPE STANDARD TABLE OF ty_sww,
+          lv_err_msg TYPE bapi_msg.
+
+    CHECK iv_belnr IS NOT INITIAL.
+
+    SELECT a~wi_id,b~wi_type,b~wi_stat,b~wi_rh_task,b~top_wi_id
+      INTO CORRESPONDING FIELDS OF TABLE @lt_sww
+      FROM sww_wi2obj AS a
+     INNER JOIN swwwihead AS b ON b~wi_id = a~wi_id
+     WHERE a~sont_key_part_1 = @iv_belnr.
+
+    DATA(lv_lines) = lines( lt_sww ).
+    IF lv_lines > 2.
+      SORT lt_sww BY wi_id.
+      DELETE ADJACENT DUPLICATES FROM lt_sww COMPARING wi_id.
+    ENDIF.
+
+    CASE iv_process_step.
+      WHEN mc_step1. "Feststellung
+        lt_sww_f = VALUE #( FOR ls_line IN lt_sww WHERE ( wi_stat = 'STARTED' AND wi_type = 'F' ) ( ls_line ) ). "Workflowmuster
+        DATA(lv_lines_f) = lines( lt_sww_f ).
+        IF lv_lines_f <> 1.
+          MESSAGE e010(zmm) WITH iv_belnr '0000' 'Feststellung' INTO lv_err_msg.
+        ENDIF.
+
+        lt_sww_w1 = VALUE #( FOR ls_line IN lt_sww WHERE ( ( wi_stat = 'READY' OR wi_stat = 'SELECTED' OR wi_stat = 'WAITING' ) AND wi_type = 'W' AND top_wi_id = VALUE #( lt_sww_f[ 1 ]-top_wi_id OPTIONAL ) ) ( ls_line ) ). "Workflowitem
+        DATA(lv_lines_w1) = lines( lt_sww_w1 ).
+
+        IF lv_lines_w1 = 1.
+          r = lt_sww_w1[ 1 ]-wi_id.
+        ELSE.
+          MESSAGE e010(zmm) WITH iv_belnr '0000' 'Feststellung' INTO lv_err_msg.
+        ENDIF.
+      WHEN mc_step2. "Anordnung
+        lt_sww_f = VALUE #( FOR ls_line IN lt_sww WHERE ( wi_stat = 'STARTED' AND wi_type = 'F' ) ( ls_line ) ).
+        lv_lines_f = lines( lt_sww_f ).
+        IF lv_lines_f <> 1.
+          MESSAGE e010(zmm) WITH iv_belnr '0000' 'Anordnung' INTO lv_err_msg.
+        ENDIF.
+
+        lt_sww_w1 = VALUE #( FOR ls_line IN lt_sww WHERE ( wi_stat = 'COMPLETED' AND wi_type = 'W' AND top_wi_id = VALUE #( lt_sww_f[ 1 ]-top_wi_id OPTIONAL ) ) ( ls_line ) ).
+        lt_sww_w2 = VALUE #( FOR ls_line IN lt_sww WHERE ( ( wi_stat = 'READY' OR wi_stat = 'SELECTED' OR wi_stat = 'WAITING' ) AND wi_type = 'W' AND top_wi_id = VALUE #( lt_sww_f[ 1 ]-top_wi_id OPTIONAL ) ) ( ls_line ) ).
+        lv_lines_w1 = lines( lt_sww_w1 ).
+        DATA(lv_lines_w2) = lines( lt_sww_w2 ).
+
+        IF lv_lines_w1 = 1 AND lv_lines_w2 = 1.
+          r = lt_sww_w2[ 1 ]-wi_id.
+        ELSE.
+          MESSAGE e010(zmm) WITH iv_belnr '0000' 'Anordnung' INTO lv_err_msg.
+        ENDIF.
+      WHEN mc_step3. "Kasse
+        lt_sww_f = VALUE #( FOR ls_line IN lt_sww WHERE ( wi_stat = 'STARTED' AND wi_type = 'F' ) ( ls_line ) ).
+        lv_lines_f = lines( lt_sww_f ).
+        IF lv_lines_f <> 1.
+          MESSAGE e010(zmm) WITH iv_belnr '0000' 'Kasse' INTO lv_err_msg.
+        ENDIF.
+
+        lt_sww_w1 = VALUE #( FOR ls_line IN lt_sww WHERE ( wi_stat = 'COMPLETED' AND wi_type = 'W' AND top_wi_id = VALUE #( lt_sww_f[ 1 ]-top_wi_id OPTIONAL ) ) ( ls_line ) ).
+        lt_sww_w2 = VALUE #( FOR ls_line IN lt_sww WHERE ( ( wi_stat = 'READY' OR wi_stat = 'SELECTED' OR wi_stat = 'WAITING' ) AND wi_type = 'W' AND top_wi_id = VALUE #( lt_sww_f[ 1 ]-top_wi_id OPTIONAL ) ) ( ls_line ) ).
+        lv_lines_w1 = lines( lt_sww_w1 ).
+        lv_lines_w2 = lines( lt_sww_w2 ).
+
+        IF lv_lines_w1 = 2 AND lv_lines_w2 = 1.
+          r = lt_sww_w2[ 1 ]-wi_id.
+        ELSE.
+          MESSAGE e010(zmm) WITH iv_belnr '0000' 'Kasse' INTO lv_err_msg.
+        ENDIF.
+      WHEN OTHERS.
+    ENDCASE.
+
+    IF lv_err_msg IS NOT INITIAL.
+      UPDATE zmm_signature SET error_msg = lv_err_msg
+        WHERE belnr        = iv_belnr
+        AND   process_step = iv_process_step.
+      RAISE EXCEPTION TYPE /iwbep/cx_mgw_busi_exception
+        EXPORTING
+          textid  = /iwbep/cx_mgw_busi_exception=>business_error
+          message = lv_err_msg.
+    ENDIF.
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Private Method ZCL_MM_SIGN_AO_BP->SET_WORKITEM_DONE
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_COMMENT                     TYPE        ZSIGN_COMMENT
+* | [!CX!] CX_DS_MESSAGE
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD set_workitem_done.
+    DATA: lx_zmm_err TYPE bapi_msg,
+          lt_return  TYPE bapirettab,
+          ls_return  TYPE bapiret2.
+
+    DATA mo_task_facade TYPE REF TO /iwpgw/if_tgw_task_facade.
+    DATA ls_task TYPE /iwpgw/if_tgw_types=>ty_task.
+
+    CREATE OBJECT mo_task_facade TYPE /iwpgw/cl_tgw_facade_bwf_v2.
+
+    TRY.
+        CALL METHOD mo_task_facade->apply_decision_on_task
+          EXPORTING
+            iv_instance_id  = CONV #( ms_data-workitem )
+            iv_decision_key = '0001'
+            iv_comments     = CONV #( iv_comment )
+            iv_reason_code  = ''
+          IMPORTING
+            es_task         = ls_task.
+      CATCH /iwbep/cx_mgw_busi_exception /iwbep/cx_mgw_tech_exception INTO DATA(lx_err).
+        DATA(lv_err) = CONV bapi_msg( lx_err->get_longtext( ) ).
+        UPDATE zmm_signature SET error_msg = lv_err
+         WHERE workitem     = ms_data-workitem
+         AND   process_step = ms_data-process_step.
+        RAISE EXCEPTION TYPE cx_ds_message
+          EXPORTING
+            previous = lx_err.
+    ENDTRY.
+
+    IF ls_task-status <> 'COMPLETED'.
+      mo_task_facade->get_return_tab( IMPORTING et_return = lt_return ).
+      IF lt_return IS NOT INITIAL.
+        ls_return = VALUE #( lt_return[ 1 ] OPTIONAL ).
+        CALL FUNCTION 'MESSAGE_TEXT_BUILD'
+          EXPORTING
+            msgid               = ls_return-id
+            msgnr               = ls_return-number
+            msgv1               = ls_return-message_v1
+            msgv2               = ls_return-message_v2
+            msgv3               = ls_return-message_v3
+          IMPORTING
+            message_text_output = lx_zmm_err.
+      ELSE.
+        ls_return-id         = 'ZMM'.
+        ls_return-number     = 009.
+        ls_return-type       = 'E'.
+        ls_return-message_v1 = ms_data-workitem.
+        MESSAGE e009(zmm) WITH ms_data-workitem INTO lx_zmm_err.
+      ENDIF.
+
+      UPDATE zmm_signature SET error_msg = lx_zmm_err
+         WHERE workitem     = ms_data-workitem
+         AND   process_step = ms_data-process_step.
+      RAISE EXCEPTION TYPE cx_ds_message
+        EXPORTING
+          msgid = ls_return-id
+          msgno = ls_return-number
+          msgty = ls_return-type
+          msgv1 = ls_return-message_v1
+          msgv2 = ls_return-message_v2
+          msgv3 = ls_return-message_v3.
+    ENDIF.
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Private Method ZCL_MM_SIGN_AO_BP->SET_WORKITEM_REJECTED
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_COMMENT                     TYPE        ZSIGN_COMMENT
+* | [!CX!] CX_DS_MESSAGE
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD set_workitem_rejected.
+    DATA: lx_zmm_err TYPE bapi_msg,
+          lt_return  TYPE bapirettab,
+          ls_return  TYPE bapiret2.
+
+    DATA mo_task_facade TYPE REF TO /iwpgw/if_tgw_task_facade.
+    DATA ls_task TYPE /iwpgw/if_tgw_types=>ty_task.
+
+    CREATE OBJECT mo_task_facade TYPE /iwpgw/cl_tgw_facade_bwf_v2.
+    TRY.
+        CALL METHOD mo_task_facade->apply_decision_on_task
+          EXPORTING
+            iv_instance_id  = CONV #( ms_data-workitem )
+            iv_decision_key = '0002'
+            iv_comments     = CONV #( iv_comment )
+            iv_reason_code  = ''
+          IMPORTING
+            es_task         = ls_task.
+      CATCH /iwbep/cx_mgw_busi_exception /iwbep/cx_mgw_tech_exception INTO DATA(lx_err).
+        DATA(lv_err) = CONV bapi_msg( lx_err->get_longtext( ) ).
+        UPDATE zmm_signature SET error_msg = lv_err
+         WHERE workitem     = ms_data-workitem
+         AND   process_step = ms_data-process_step.
+        RAISE EXCEPTION TYPE cx_ds_message
+          EXPORTING
+            previous = lx_err.
+    ENDTRY.
+
+    IF ls_task-status <> 'COMPLETED'.
+      mo_task_facade->get_return_tab( IMPORTING et_return = lt_return ).
+      IF lt_return IS NOT INITIAL.
+        ls_return = VALUE #( lt_return[ 1 ] OPTIONAL ).
+
+        CALL FUNCTION 'MESSAGE_TEXT_BUILD'
+          EXPORTING
+            msgid               = ls_return-id
+            msgnr               = ls_return-number
+            msgv1               = ls_return-message_v1
+            msgv2               = ls_return-message_v2
+            msgv3               = ls_return-message_v3
+          IMPORTING
+            message_text_output = lx_zmm_err.
+      ELSE.
+        ls_return-id         = 'ZMM'.
+        ls_return-number     = 009.
+        ls_return-type       = 'E'.
+        ls_return-message_v1 = ms_data-workitem.
+        MESSAGE e009(zmm) WITH ms_data-workitem  INTO lx_zmm_err.
+      ENDIF.
+
+      UPDATE zmm_signature SET error_msg = lx_zmm_err
+         WHERE workitem     = ms_data-workitem
+         AND   process_step = ms_data-process_step.
+      RAISE EXCEPTION TYPE cx_ds_message
+        EXPORTING
+          msgid = ls_return-id
+          msgno = ls_return-number
+          msgty = ls_return-type
+          msgv1 = ls_return-message_v1
+          msgv2 = ls_return-message_v2
+          msgv3 = ls_return-message_v3.
+    ENDIF.
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Private Method ZCL_MM_SIGN_AO_BP->SET_WORKITEM_STATUS
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_STATUS                      TYPE        SWR_WISTAT-STATUS
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD set_workitem_status.
+    "OBSOLET
+*    "Wraper für Funktionsbaustein sap_wapi_set_workitem_status
+*
+*    DATA new_status TYPE swr_wistat.
+*    DATA return_code TYPE sy-subrc.
+*
+*    CHECK iv_status IS NOT INITIAL AND ms_data-workitem IS NOT INITIAL.
+*
+*    CALL FUNCTION 'SAP_WAPI_SET_WORKITEM_STATUS'
+*      EXPORTING
+*        workitem_id             = ms_data-workitem
+*        status                  = iv_status
+*        user                    = sy-uname
+*        language                = sy-langu
+*        do_commit               = 'X'
+*        check_inbox_restriction = space
+*      IMPORTING
+*        new_status              = new_status
+*        return_code             = return_code.
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZCL_MM_SIGN_AO_BP->ZIF_SIGN_HANDLER~HANDLE_REJECTED
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_DOCID                       TYPE        ZSIGN_ID
+* | [--->] IV_COMMENT                     TYPE        ZSIGN_COMMENT(optional)
+* | [!CX!] CX_DS_MESSAGE
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD zif_sign_handler~handle_rejected.
+    "Abgelehnt
+
+    "Workitem ermitteln
+    set_workitem( ).
+
+    "Workflow ablehnen
+    set_workitem_rejected( iv_comment ).
+
+    "Vorgang auf abgelehnt setzen
+    reject( ).
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZCL_MM_SIGN_AO_BP->ZIF_SIGN_HANDLER~HANDLE_APPROVED_ONLY
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_DOCID                       TYPE        ZSIGN_ID
+* | [--->] IV_COMMENT                     TYPE        ZSIGN_COMMENT(optional)
+* | [!CX!] CX_DS_MESSAGE
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  METHOD zif_sign_handler~handle_approved_only.
+    "20240327_MR(GCC): Genehmigen ohne Signieren
+    DATA error_msg TYPE string.
+
+    "Prüfen, ob letzter Arbeitsschritt (Kasse) erreicht
+    IF ms_data-process_step <> mc_step3.
+      MESSAGE e010(z_mm_signature) INTO error_msg.
+      raise_from_sy( ).
+    ENDIF.
+
+    "Sicherstellen, dass zsign-Vorgang verknüpft ist
+    IF ms_data-sign_document_id IS INITIAL.
+      MESSAGE e011(z_mm_signature) INTO error_msg.
+      raise_from_sy( ).
+    ENDIF.
+
+    "Signiertes PDF ermitteln
+    DATA(document_content) = NEW zcl_sign_main( ms_data-sign_document_id )->get_document_content( ).
+
+    "Signiertes Dokument archivieren
+    write_pdf_to_archive( document_content ).
+
+    "Workitem ermitteln
+    set_workitem( ).
+
+    "Workitem abschließen
+    set_workitem_done( iv_comment = iv_comment ).
+
+    "Vorgang abschließen
+    set_signed( ).
+
+  ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Private Method ZCL_MM_SIGN_AO_BP->IS_RELEASE_IMMEDIATELY
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_BELNR                       TYPE        EBELN
+* | [<-()] R                              TYPE        ABAP_BOOL
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+  method IS_RELEASE_IMMEDIATELY.
+
+   SELECT bukrs
+      FROM ekko INTO @DATA(lv_bukrs)
+      WHERE ebeln = @iv_belnr.
+     ENDSELECT.
+
+     IF lv_bukrs = '0085'.
+       r = abap_true.
+     ELSE.
+       r = abap_false.
+     ENDIF.
+
+  endmethod.
+ENDCLASS.

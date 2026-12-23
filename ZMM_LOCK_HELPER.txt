@@ -1,0 +1,141 @@
+class ZMM_LOCK_HELPER definition
+  public
+  final
+  create public .
+
+public section.
+
+  methods DELETE_ENTRY_LOCK
+    importing
+      !IV_BELNR type RE_BELNR
+      !IV_GJAHR type GJAHR
+      !IV_USER type UNAME optional .
+  methods INSERT_ENTRY_LOCK
+    importing
+      !IS_LOCK_SIG type ZMM_LOCK_SIG
+    returning
+      value(RV_ALREADY_LOCKED) type ABAP_BOOL .
+  methods READ_ENTRY_LOCK
+    importing
+      !IV_BELNR type RE_BELNR
+      !IV_GJAHR type GJAHR
+    returning
+      value(RS_LOCK_SIG) type ZMM_LOCK_SIG .
+  methods DELETE_OLD_ENTRIES .
+  methods UPDATE_ENTRY_LOCK
+    importing
+      !IV_BELNR type RE_BELNR
+      !IV_GJAHR type GJAHR
+      !IV_TS type TIMESTAMP .
+  methods DELETE_BY_USER
+    importing
+      !IV_USER type UNAME .
+  methods READ_ALL
+    returning
+      value(RT_LOCK_SIG) type ZMM_TT_LOCK_SIG .
+protected section.
+private section.
+ENDCLASS.
+
+
+
+CLASS ZMM_LOCK_HELPER IMPLEMENTATION.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZMM_LOCK_HELPER->DELETE_BY_USER
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_USER                        TYPE        UNAME
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+METHOD delete_by_user.
+  DELETE FROM zmm_lock_sig WHERE user_lock = iv_user.
+ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZMM_LOCK_HELPER->DELETE_ENTRY_LOCK
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_BELNR                       TYPE        RE_BELNR
+* | [--->] IV_GJAHR                       TYPE        GJAHR
+* | [--->] IV_USER                        TYPE        UNAME(optional)
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+METHOD delete_entry_lock.
+  IF iv_user IS SUPPLIED.
+    DELETE FROM zmm_lock_sig
+      WHERE belnr     = iv_belnr
+      AND   gjahr     = iv_gjahr
+      AND   user_lock = iv_user.
+  ELSE.
+    DELETE FROM zmm_lock_sig
+      WHERE belnr     = iv_belnr
+      AND   gjahr     = iv_gjahr.
+  ENDIF.
+ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZMM_LOCK_HELPER->DELETE_OLD_ENTRIES
+* +-------------------------------------------------------------------------------------------------+
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+METHOD delete_old_entries.
+  DATA lv_ts TYPE timestamp.
+
+  GET TIME STAMP FIELD lv_ts.
+  DATA(lv_ts_out) = cl_abap_tstmp=>subtractsecs( tstmp = lv_ts secs = 3600 ). "60 min abgezogen
+  DELETE FROM zmm_lock_sig WHERE ts_lock < @lv_ts_out.
+ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZMM_LOCK_HELPER->INSERT_ENTRY_LOCK
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IS_LOCK_SIG                    TYPE        ZMM_LOCK_SIG
+* | [<-()] RV_ALREADY_LOCKED              TYPE        ABAP_BOOL
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+METHOD insert_entry_lock.
+  INSERT zmm_lock_sig FROM is_lock_sig.
+  IF sy-subrc <> 0.
+    rv_already_locked = abap_true.
+  ENDIF.
+ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZMM_LOCK_HELPER->READ_ALL
+* +-------------------------------------------------------------------------------------------------+
+* | [<-()] RT_LOCK_SIG                    TYPE        ZMM_TT_LOCK_SIG
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+METHOD read_all.
+  SELECT * FROM zmm_lock_sig INTO TABLE rt_lock_sig.
+ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZMM_LOCK_HELPER->READ_ENTRY_LOCK
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_BELNR                       TYPE        RE_BELNR
+* | [--->] IV_GJAHR                       TYPE        GJAHR
+* | [<-()] RS_LOCK_SIG                    TYPE        ZMM_LOCK_SIG
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+METHOD read_entry_lock.
+  SELECT SINGLE * FROM zmm_lock_sig
+    INTO  rs_lock_sig
+    WHERE belnr = iv_belnr
+    AND   gjahr = iv_gjahr.
+ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Public Method ZMM_LOCK_HELPER->UPDATE_ENTRY_LOCK
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_BELNR                       TYPE        RE_BELNR
+* | [--->] IV_GJAHR                       TYPE        GJAHR
+* | [--->] IV_TS                          TYPE        TIMESTAMP
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+METHOD update_entry_lock.
+  UPDATE zmm_lock_sig
+    SET ts_lock = iv_ts
+    WHERE belnr = iv_belnr
+    AND   gjahr = iv_gjahr.
+ENDMETHOD.
+ENDCLASS.

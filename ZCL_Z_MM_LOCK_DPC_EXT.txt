@@ -1,0 +1,116 @@
+class ZCL_Z_MM_LOCK_DPC_EXT definition
+  public
+  inheriting from ZCL_Z_MM_LOCK_DPC
+  create public .
+
+public section.
+protected section.
+
+  methods LOCKSIGS_GET_ENTITY
+    redefinition .
+  methods LOCKSIGS_DELETE_ENTITY
+    redefinition .
+private section.
+ENDCLASS.
+
+
+
+CLASS ZCL_Z_MM_LOCK_DPC_EXT IMPLEMENTATION.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Protected Method ZCL_Z_MM_LOCK_DPC_EXT->LOCKSIGS_DELETE_ENTITY
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_ENTITY_NAME                 TYPE        STRING
+* | [--->] IV_ENTITY_SET_NAME             TYPE        STRING
+* | [--->] IV_SOURCE_NAME                 TYPE        STRING
+* | [--->] IT_KEY_TAB                     TYPE        /IWBEP/T_MGW_NAME_VALUE_PAIR
+* | [--->] IO_TECH_REQUEST_CONTEXT        TYPE REF TO /IWBEP/IF_MGW_REQ_ENTITY_D(optional)
+* | [--->] IT_NAVIGATION_PATH             TYPE        /IWBEP/T_MGW_NAVIGATION_PATH
+* | [!CX!] /IWBEP/CX_MGW_BUSI_EXCEPTION
+* | [!CX!] /IWBEP/CX_MGW_TECH_EXCEPTION
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+METHOD locksigs_delete_entity.
+  DATA(lo_lock_helper) = NEW zmm_lock_helper( ).
+
+  LOOP AT it_key_tab ASSIGNING FIELD-SYMBOL(<fs_key_tab>).
+    CASE <fs_key_tab>-name.
+      WHEN 'Rechnungsnummer'.
+        DATA(lv_rechnr) = <fs_key_tab>-value.
+      WHEN 'Gjahr'.
+        DATA(lv_gjahr) = <fs_key_tab>-value.
+    ENDCASE.
+  ENDLOOP.
+
+  lo_lock_helper->delete_entry_lock( iv_belnr = CONV #( lv_rechnr )
+                                     iv_gjahr = CONV #( lv_gjahr )
+                                     iv_user  = sy-uname ).
+  lo_lock_helper->delete_old_entries( ).
+ENDMETHOD.
+
+
+* <SIGNATURE>---------------------------------------------------------------------------------------+
+* | Instance Protected Method ZCL_Z_MM_LOCK_DPC_EXT->LOCKSIGS_GET_ENTITY
+* +-------------------------------------------------------------------------------------------------+
+* | [--->] IV_ENTITY_NAME                 TYPE        STRING
+* | [--->] IV_ENTITY_SET_NAME             TYPE        STRING
+* | [--->] IV_SOURCE_NAME                 TYPE        STRING
+* | [--->] IT_KEY_TAB                     TYPE        /IWBEP/T_MGW_NAME_VALUE_PAIR
+* | [--->] IO_REQUEST_OBJECT              TYPE REF TO /IWBEP/IF_MGW_REQ_ENTITY(optional)
+* | [--->] IO_TECH_REQUEST_CONTEXT        TYPE REF TO /IWBEP/IF_MGW_REQ_ENTITY(optional)
+* | [--->] IT_NAVIGATION_PATH             TYPE        /IWBEP/T_MGW_NAVIGATION_PATH
+* | [<---] ER_ENTITY                      TYPE        ZCL_Z_MM_LOCK_MPC=>TS_LOCKSIG
+* | [<---] ES_RESPONSE_CONTEXT            TYPE        /IWBEP/IF_MGW_APPL_SRV_RUNTIME=>TY_S_MGW_RESPONSE_ENTITY_CNTXT
+* | [!CX!] /IWBEP/CX_MGW_BUSI_EXCEPTION
+* | [!CX!] /IWBEP/CX_MGW_TECH_EXCEPTION
+* +--------------------------------------------------------------------------------------</SIGNATURE>
+METHOD locksigs_get_entity.
+  DATA: ls_entity         TYPE zcl_z_mm_lock_mpc=>ts_locksig,
+        lv_already_locked TYPE abap_bool VALUE abap_false,
+        lv_ts             TYPE timestamp,
+        lv_bearbeitertext TYPE  user_addr-name_textc.
+
+  DATA(lr_lock_helper) = NEW zmm_lock_helper( ).
+
+  GET TIME STAMP FIELD lv_ts.
+
+  DATA(ls_lock_sig) = VALUE zmm_lock_sig( belnr     = CONV re_belnr( it_key_tab[ 1 ]-value )
+                                          gjahr     = CONV gjahr( it_key_tab[ 2 ]-value )
+                                          user_lock = sy-uname
+                                          ts_lock   = lv_ts ) .
+
+  lv_already_locked = lr_lock_helper->insert_entry_lock( ls_lock_sig ).
+
+  IF lv_already_locked = abap_true.
+    DATA(ls_lock_sig_read) = lr_lock_helper->read_entry_lock( iv_belnr = ls_lock_sig-belnr iv_gjahr = ls_lock_sig-gjahr ).
+
+    IF ls_lock_sig_read-user_lock = sy-uname.
+      lv_already_locked = abap_false.
+      lr_lock_helper->update_entry_lock( iv_belnr = ls_lock_sig-belnr iv_gjahr = ls_lock_sig-gjahr iv_ts = lv_ts ).
+    ELSE.
+      DATA(lv_ts_out) = cl_abap_tstmp=>add( tstmp = ls_lock_sig_read-ts_lock secs = 3600 ). "60 min hinzufügen
+
+      IF lv_ts_out < lv_ts.
+        "Eintrag löschen!
+        lr_lock_helper->delete_entry_lock( iv_belnr = ls_lock_sig-belnr
+                                           iv_gjahr = ls_lock_sig-gjahr ).
+        "Lock neu setzen
+        lr_lock_helper->insert_entry_lock( ls_lock_sig ).
+        lv_already_locked = abap_false.
+      ELSE.
+
+        SELECT SINGLE name_text
+          FROM user_addrp
+          INTO @lv_bearbeitertext
+          WHERE bname = @ls_lock_sig_read-user_lock.
+
+      ENDIF.
+    ENDIF.
+  ENDIF.
+
+  er_entity-rechnungsnummer = ls_lock_sig-belnr.
+  er_entity-islock          = lv_already_locked.
+  er_entity-bearbeitertext  = lv_bearbeitertext.
+  er_entity-bearbeiternummer = ls_lock_sig_read-user_lock.
+ENDMETHOD.
+ENDCLASS.
